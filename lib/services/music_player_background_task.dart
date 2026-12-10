@@ -1,3 +1,6 @@
+// AudioDeviceType (used to detect output devices disconnecting) is marked experimental in audio_session.
+// ignore_for_file: experimental_member_use
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -279,6 +282,47 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     }
   }
 
+  /// Output devices whose removal means audio would otherwise move to the phone's own speaker.
+  static const _externalOutputDeviceTypes = <AudioDeviceType>{
+    AudioDeviceType.bluetoothA2dp,
+    AudioDeviceType.usbAudio,
+    AudioDeviceType.wiredHeadset,
+    AudioDeviceType.wiredHeadphones,
+    AudioDeviceType.lineAnalog,
+    AudioDeviceType.lineDigital,
+    AudioDeviceType.auxLine,
+    AudioDeviceType.hearingAid,
+  };
+
+  /// Pauses playback when an external output device (car, headphones, speaker) disconnects on Android.
+  ///
+  /// Android's "audio becoming noisy" broadcast is not enough on its own: audio_session only listens for it
+  /// while Finamp holds audio focus, so it is missed after focus was lost (e.g. to Android Auto, the assistant
+  /// or a call). The device list callback does not depend on audio focus.
+  void _pauseIfExternalOutputRemoved(Set<AudioDevice> devicesRemoved) {
+    if (!Platform.isAndroid || !_player.playing) {
+      return;
+    }
+    final removedOutputs = devicesRemoved
+        .where((device) => device.isOutput && _externalOutputDeviceTypes.contains(device.type))
+        .toList();
+    if (removedOutputs.isEmpty) {
+      return;
+    }
+    _outputLogger.info('External output device removed while playing ($removedOutputs), pausing playback');
+    _pauseImmediately();
+  }
+
+  /// Pauses at once, for when the output device has gone away: no fade-out through the phone speaker,
+  /// and not ignored by the play/pause guard that follows a skip. Any fade in progress is cancelled so
+  /// the next [play] starts cleanly.
+  Future<void> _pauseImmediately() {
+    if (fadeState.value.fadeDirection != FadeDirection.none) {
+      fadeState.add(fadeState.value.copyWith(fadeDirection: FadeDirection.none));
+    }
+    return _player.pause();
+  }
+
   static Future<void> configureAudioSession() async {
     final session = await AudioSession.instance;
     await session.configure(
@@ -367,13 +411,14 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
         if (FinampSettingsHelper.finampSettings.duckOnAudioInterruption) {
           // if this is enabled, we let the [AudioPlayer] handle this automatically, via [handleInterruptions]
         } else {
-          // if ducking is disabled, the audio player doesn't handle interruptions on its own, so we need to make sure to pause
-          pause();
+          // if ducking is disabled, the audio player doesn't handle interruptions on its own, so we need to make sure to pause.
+          _pauseImmediately();
         }
       });
       session.devicesChangedEventStream.listen((event) {
         _outputLogger.info('Devices added:   ${event.devicesAdded}');
         _outputLogger.info('Devices removed: ${event.devicesRemoved}');
+        _pauseIfExternalOutputRemoved(event.devicesRemoved);
       });
     });
 
